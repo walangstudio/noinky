@@ -1,0 +1,14 @@
+package studio.walang.noinky
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Test
+
+class QuantizeTest {
+    private val palette = intArrayOf(0x000000, 0xFFFFFF, 0xC81E1E, 0xF0C800)
+
+    @Test fun solidColoursMapToTheirInk() {
+        val px = intArrayOf(0xFF000000.toInt(), 0xFFFFFFFF.toInt(), 0xFFD02020.toInt(), 0xFFF8D000.toInt())
+        assertArrayEquals(byteArrayOf(0, 1, 2, 3), quantize(px, 4, 1, palette, diffuse = false))
+    }
+
+}
