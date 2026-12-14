@@ -1,6 +1,7 @@
 package studio.walang.noinky
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.content.res.Configuration
@@ -25,10 +26,12 @@ import android.widget.Button
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.Toast
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import studio.walang.noinky.device.DEVICES
+import studio.walang.noinky.device.Device
 import studio.walang.noinky.device.DeviceError
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicReference
@@ -37,8 +40,10 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
 
     private enum class State { EMPTY, EDITING, ARMED, WRITING }
 
-    // ponytail: first device only; add a picker when a second driver lands.
-    private val device = DEVICES.first()
+    /** An image and the screen it was rendered for, so a write can't mix two screens. */
+    private class Frame(val device: Device, val pixels: ByteArray)
+
+    private var device = DEVICES.first()
     private var nfc: NfcAdapter? = null
     private lateinit var title: TextView
     private lateinit var line: TextView
@@ -47,6 +52,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
     private lateinit var preview: ImageView
     private lateinit var primary: Button
     private lateinit var photoBtn: Button
+    private lateinit var deviceBtn: Button
     private lateinit var ditherBtn: Button
     private lateinit var editTools: List<View>
     private val sliders = mutableListOf<SeekBar>()
@@ -56,8 +62,9 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
     private var quiet = false
     /** Shared by the UI thread and the NFC thread; ARMED to WRITING and Cancel race, so both use compareAndSet. */
     private val state = AtomicReference(State.EMPTY)
-    /** What the keychain will show: palette indices, rendered on the UI thread from the editor. */
-    @Volatile private var frame: ByteArray? = null
+    /** What the tag will show, rendered on the UI thread from the editor. */
+    @Volatile private var frame: Frame? = null
+    private val render = Runnable(::renderPreview)
 
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
@@ -73,11 +80,14 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
             @Suppress("DEPRECATION")
             photo = s.getParcelable(KEY_PHOTO)
         }
+        val chosen = getPreferences(MODE_PRIVATE).getString(KEY_DEVICE, null)
+        device = DEVICES.find { it.id == chosen } ?: DEVICES.first()
         buildUi()
+        showDevice()
         applyLevels()
         val uri = photo
         if (uri != null) load(uri)
-        else go(State.EMPTY, "Pick a photo", if (nfc == null) "This phone has no NFC, so it can't write to a keychain." else "Then crop it to a square and send it to the keychain.")
+        else go(State.EMPTY, "Pick a photo", if (nfc == null) "This phone has no NFC, so it can't write to a tag." else "Then crop it and send it to your tag.")
     }
 
     private fun buildUi() {
@@ -106,17 +116,19 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         }
         preview = ImageView(this).apply {
             adjustViewBounds = true
-            contentDescription = "Preview of the image as the keychain will show it"
+            contentDescription = "Preview of the image as the tag will show it"
         }
         val previewCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(label(12f, R.color.text2).apply { text = "Keychain preview" })
+            addView(label(12f, R.color.text2).apply { text = "Tag preview" })
             addView(preview, match().apply { topMargin = 4.dp })
         }
         val editor = LinearLayout(this).apply {
             addView(crop, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 3f))
             addView(previewCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 2f).apply { leftMargin = 12.dp })
         }
+
+        deviceBtn = button("") { pickDevice() }
 
         photoBtn = button("Photo") { pick() }
         val rotate = button("Rotate") { crop.rotate() }.apply { contentDescription = "Rotate 90 degrees" }
@@ -141,6 +153,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, pad)
             addView(card, match())
+            addView(deviceBtn, match().apply { topMargin = 12.dp })
             addView(editor, match().apply { topMargin = 12.dp })
             addView(tools, match().apply { topMargin = 12.dp })
             addView(adjustHeader, match().apply { topMargin = 16.dp })
@@ -179,10 +192,41 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
 
     private fun pick() = startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).setType("image/*"), PICK)
 
+    private fun pickDevice() {
+        AlertDialog.Builder(this)
+            .setTitle("Which screen do you have?")
+            .setSingleChoiceItems(DEVICES.map { it.name }.toTypedArray(), DEVICES.indexOf(device)) { d, i ->
+                d.dismiss()
+                select(DEVICES[i])
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun select(d: Device) {
+        if (d === device) return
+        // Disarm first, or a tag tapped right now gets the old crop stretched to the new shape.
+        val disarmed = state.compareAndSet(State.ARMED, State.EDITING)
+        if (state.get() == State.WRITING) return Toast.makeText(this, "Can't change the screen while writing", Toast.LENGTH_SHORT).show()
+        val reshaped = crop.aspect != d.width / d.height.toFloat()
+        device = d
+        getPreferences(MODE_PRIVATE).edit().putString(KEY_DEVICE, d.id).apply()
+        showDevice()
+        // A new shape re-renders once the crop is laid out again.
+        if (!reshaped) renderPreview()
+        show("Screen changed", "Make sure it matches your tag; a wrong size can't always be detected." + if (disarmed) " Check the crop, then press Ready to send." else "")
+    }
+
+    private fun showDevice() {
+        deviceBtn.text = "Screen: ${device.name}"
+        crop.aspect = device.width / device.height.toFloat()
+    }
+
     private fun arm() {
-        val adapter = nfc ?: return go(State.EDITING, "No NFC", "This phone has no NFC, so it can't write to a keychain.")
+        val adapter = nfc ?: return go(State.EDITING, "No NFC", "This phone has no NFC, so it can't write to a tag.")
         if (!adapter.isEnabled) return go(State.EDITING, "NFC is off", "Turn on NFC in Settings, then press Ready to send.")
-        go(State.ARMED, "Ready - hold the keychain to the phone", "Place it flat on the back of the phone and keep it still.")
+        renderPreview()
+        go(State.ARMED, "Ready - hold the tag to the phone", "Place it flat on the back of the phone and keep it still.")
     }
 
     /** Sets [state] now on the calling thread, then updates the screen on the UI thread. */
@@ -208,6 +252,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
                 State.WRITING -> "Writing…"
             }
             primary.isEnabled = s != State.WRITING
+            deviceBtn.isEnabled = s != State.WRITING
             photoBtn.isEnabled = s != State.WRITING
             crop.isEnabled = s != State.WRITING
             val editable = crop.bitmap != null && s != State.WRITING
@@ -227,7 +272,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         try {
             crop.bitmap = decode(uri)
             photo = uri
-            go(State.EDITING, "Editing", "Drag and pinch to crop. The preview is what the keychain will show.")
+            go(State.EDITING, "Editing", "Drag and pinch to crop. The preview is what the tag will show.")
         } catch (e: OutOfMemoryError) {
             go(fallback, "Photo too large", "Try a smaller photo.")
         } catch (e: Exception) {
@@ -263,7 +308,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         out.putBoolean(KEY_DIFFUSE, diffuse)
     }
 
-    // Reader mode stays on while the app is open so a tapped keychain comes here, not to the
+    // Reader mode stays on while the app is open so a tapped tag comes here, not to the
     // system "New tag collected" screen. Cost: no tap-to-pay while Noinky is in front.
     override fun onResume() {
         super.onResume()
@@ -285,22 +330,22 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         if (img == null || !state.compareAndSet(State.ARMED, State.WRITING)) {
             when (state.get()) {
                 State.EMPTY -> show("Not ready yet", "Choose a photo first.")
-                State.EDITING -> show("Not ready yet", "Press Ready to send, then hold the keychain to the phone.")
+                State.EDITING -> show("Not ready yet", "Press Ready to send, then hold the tag to the phone.")
                 else -> {}
             }
             return
         }
-        show("Writing - don't move", "Keep holding for about 20 seconds.")
+        show("Writing - don't move", "Keep holding until it says Done.")
         runOnUiThread { bar.progress = 0 }
         try {
-            device.write(tag, img) { p -> runOnUiThread { bar.progress = p } }
-            go(State.EDITING, "Done", "The keychain shows your photo. You can move it now.")
+            img.device.write(tag, img.pixels) { p -> runOnUiThread { bar.progress = p } }
+            go(State.EDITING, "Done", "The tag shows your photo. You can move it now.")
         } catch (e: DeviceError) {
             go(State.EDITING, "Couldn't write", e.message!!)
         } catch (e: Throwable) {
             // IOException when the tag leaves the field, SecurityException "Tag is out of date"; Throwable so nothing leaves the UI stuck in WRITING.
             Log.w(TAG, "write failed", e)
-            go(State.ARMED, "Lost the keychain", "Hold it flat and still on the back of the phone to try again.")
+            go(State.ARMED, "Lost the tag", "Hold it flat and still on the back of the phone to try again.")
         }
     }
 
@@ -319,15 +364,27 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         ditherBtn.isSelected = diffuse
     }
 
+    // Large screens take too long to dither on every drag event, so they wait for a short pause.
+    // Not while armed: a tag can arrive at any moment and must get what the crop box shows.
     private fun updatePreview() {
-        if (quiet || crop.bitmap == null) return
+        if (quiet) return
+        crop.removeCallbacks(render)
+        if (device.width * device.height > 60_000 && state.get() != State.ARMED) crop.postDelayed(render, 100) else renderPreview()
+    }
+
+    private fun renderPreview() {
+        crop.removeCallbacks(render)
+        if (crop.bitmap == null || crop.width == 0) return
         val w = device.width
         val h = device.height
         val idx = quantize(crop.render(w, h), w, h, device.palette, diffuse)
-        frame = idx
+        frame = Frame(device, idx)
         val bmp = Bitmap.createBitmap(IntArray(idx.size) { device.palette[idx[it].toInt()] or 0xFF000000.toInt() }, w, h, Bitmap.Config.ARGB_8888)
-        // Nearest-neighbour so the dither dots look like the panel, not a blur.
-        preview.setImageDrawable(BitmapDrawable(resources, bmp).apply { isFilterBitmap = false })
+        // Nearest-neighbour so the dither dots look like the panel, not a blur. Panels wider than the preview
+        // (two thirds of the crop box) are averaged down, or the dots turn into stripes.
+        val room = crop.width * 2 / 3
+        val shown = if (w > room * 3 / 2) Bitmap.createScaledBitmap(bmp, w / 2, h / 2, true) else bmp
+        preview.setImageDrawable(BitmapDrawable(resources, shown).apply { isFilterBitmap = w > room })
     }
 
     private fun applyLevels() {
@@ -373,6 +430,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         private const val KEY_PHOTO = "photo"
         private const val KEY_LEVELS = "levels"
         private const val KEY_DIFFUSE = "diffuse"
+        private const val KEY_DEVICE = "device"
         private val DEFAULTS = intArrayOf(50, 55, 80) // brightness, contrast, colour; 50 = unchanged
     }
 }

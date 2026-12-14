@@ -8,6 +8,8 @@ import java.io.IOException
  * The app renders the photo at [width]x[height] as indices into [palette], then calls [write].
  */
 interface Device {
+    /** Saved to remember the user's choice: never change it. */
+    val id: String
     val name: String
     val width: Int
     val height: Int
@@ -22,4 +24,4 @@ interface Device {
 /** A failure the user can act on; the message is shown as is. */
 class DeviceError(message: String) : IOException(message)
 
-val DEVICES: List<Device> = listOf(BwryKeychain)
+val DEVICES: List<Device> = listOf(BwryKeychain) + NfcaProtocol.PANELS.map(::NfcaTag)

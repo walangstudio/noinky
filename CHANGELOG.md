@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.0] - 2026-12-14
+
+### Added
+- Screen picker. The crop box, preview and inks follow the chosen screen, and the choice is remembered.
+- Experimental drivers for NFC-powered e-paper that uses raw NfcA commands: 1.54" and 2.13" black/white/red, and 2.13", 2.7", 2.9", 4.2" and 7.5" black/white. Not yet tested on real hardware.
+
+### Changed
+- Black/white screens dither by brightness, so saturated colours become shades instead of solid black.
+
 ## [0.1.0] - 2026-12-13
 
 ### Added
