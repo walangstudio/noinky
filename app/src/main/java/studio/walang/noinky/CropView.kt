@@ -52,19 +52,24 @@ class CropView(context: Context) : View(context) {
 
     fun reset() { fit(); changed() }
 
-    /** Turns 90°, then zooms and nudges so the photo still covers a non-square frame. */
+    /** Turns 90°, rescaling so the photo covers a non-square frame as much as before (the user's zoom is kept). */
     fun rotate() {
-        m.postRotate(90f, width / 2f, height / 2f)
         val b = bitmap
-        if (b != null) {
-            val r = RectF(0f, 0f, b.width.toFloat(), b.height.toFloat()).also(m::mapRect)
-            val s = maxOf(1f, width / r.width(), height / r.height())
-            m.postScale(s, s, width / 2f, height / 2f)
-            r.set(0f, 0f, b.width.toFloat(), b.height.toFloat()); m.mapRect(r)
+        if (b == null) { m.postRotate(90f, width / 2f, height / 2f); changed(); return }
+        val before = coverRatio(bounds(b))
+        m.postRotate(90f, width / 2f, height / 2f)
+        val f = coverRatio(bounds(b)) / before
+        m.postScale(f, f, width / 2f, height / 2f)
+        val r = bounds(b)
+        if (r.width() >= width && r.height() >= height)
             m.postTranslate(minOf(0f, -r.left) + maxOf(0f, width - r.right), minOf(0f, -r.top) + maxOf(0f, height - r.bottom))
-        }
         changed()
     }
+
+    private fun bounds(b: Bitmap) = RectF(0f, 0f, b.width.toFloat(), b.height.toFloat()).also(m::mapRect)
+
+    /** Scale needed to just cover the frame, relative to the current scale. */
+    private fun coverRatio(r: RectF) = maxOf(width / r.width(), height / r.height())
 
     /** The crop at [w]x[h] with colour adjustments applied. */
     fun render(w: Int, h: Int): IntArray {
