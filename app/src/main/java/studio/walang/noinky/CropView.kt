@@ -61,8 +61,7 @@ class CropView(context: Context) : View(context) {
         val f = coverRatio(bounds(b)) / before
         m.postScale(f, f, width / 2f, height / 2f)
         val r = bounds(b)
-        if (r.width() >= width && r.height() >= height)
-            m.postTranslate(minOf(0f, -r.left) + maxOf(0f, width - r.right), minOf(0f, -r.top) + maxOf(0f, height - r.bottom))
+        m.postTranslate(nudge(r.left, r.right, width), nudge(r.top, r.bottom, height))
         changed()
     }
 
@@ -130,3 +129,7 @@ class CropView(context: Context) : View(context) {
         return true
     }
 }
+
+/** Shift that pulls a covering span back over [0, size]; a span narrower than the frame is left where it is. */
+internal fun nudge(lo: Float, hi: Float, size: Int) =
+    if (hi - lo >= size - 0.5f) minOf(0f, -lo) + maxOf(0f, size - hi) else 0f

@@ -17,4 +17,11 @@ class QuantizeTest {
         val white = quantize(red, 100, 100, intArrayOf(0x000000, 0xFFFFFF)).count { it == 1.toByte() }
         assertEquals(0.30, white / 10000.0, 0.03)
     }
+
+    @Test fun rotateNudgeClosesGapsOnlyOnCoveringAxes() {
+        assertEquals(-100f, nudge(100f, 800f, 600), 0f)
+        assertEquals(50f, nudge(-150f, 550f, 600), 0f)
+        assertEquals(-100f, nudge(100f, 699.9999f, 600), 0.001f)
+        assertEquals(0f, nudge(100f, 500f, 600), 0f)
+    }
 }

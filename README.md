@@ -1,6 +1,6 @@
 # Noinky
 
-![tests](https://img.shields.io/badge/tests-12%20passing-brightgreen) ![version](https://img.shields.io/badge/version-0.2.0-blue)
+![tests](https://img.shields.io/badge/tests-13%20passing-brightgreen) ![version](https://img.shields.io/badge/version-0.2.0-blue)
 
 Noinky puts your photos on battery-less NFC e-paper keychains and tags. Crop a photo on your phone, preview it in the panel's inks, then hold the tag to the back of the phone. The phone's NFC field powers the panel while it redraws.
 
