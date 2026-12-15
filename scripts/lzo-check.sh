@@ -1,5 +1,5 @@
 #!/bin/bash
-# Decompresses the samples from EinkTest.writesLzoSamples with real liblzo2 and compares.
+# Decompresses the samples from BwryProtocolTest.writesLzoSamples with real liblzo2 and compares.
 # Run in Linux/WSL after `./gradlew test`: scripts/lzo-check.sh app/build/lzo-check
 set -euo pipefail
 dir=$1

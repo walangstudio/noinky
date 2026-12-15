@@ -7,7 +7,8 @@ import java.io.IOException
 
 /** 200x200 4-colour battery-less keychain over IsoDep. */
 object BwryKeychain : Device {
-    override val name = "4-colour NFC keychain"
+    override val id = "bwry-200"
+    override val name = "4-colour keychain"
     override val width = 200
     override val height = 200
     override val palette = BwryProtocol.PALETTE

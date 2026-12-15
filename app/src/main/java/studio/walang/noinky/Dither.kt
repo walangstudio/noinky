@@ -1,12 +1,18 @@
 package studio.walang.noinky
 
-/** Floyd-Steinberg dither of ARGB pixels to indices into [palette] (RGB). */
+/** Floyd-Steinberg dither of ARGB pixels to indices into [palette] (RGB). A grey-only palette matches brightness, not hue. */
 fun quantize(argb: IntArray, w: Int, h: Int, palette: IntArray, diffuse: Boolean = true): ByteArray {
     val err = Array(3) { FloatArray(w * h) }
     for (i in argb.indices) {
         err[0][i] = (argb[i] shr 16 and 0xFF).toFloat()
         err[1][i] = (argb[i] shr 8 and 0xFF).toFloat()
         err[2][i] = (argb[i] and 0xFF).toFloat()
+    }
+    if (palette.all { it and 0xFF == it shr 8 and 0xFF && it and 0xFF == it shr 16 and 0xFF }) {
+        for (i in argb.indices) {
+            val luma = 0.299f * err[0][i] + 0.587f * err[1][i] + 0.114f * err[2][i]
+            for (ch in 0..2) err[ch][i] = luma
+        }
     }
     val out = ByteArray(w * h)
     for (y in 0 until h) for (x in 0 until w) {
