@@ -13,7 +13,7 @@ class NfcaTag(private val panel: NfcaProtocol.Panel) : Device {
     override val height = panel.height
     override val palette = if (panel.red) intArrayOf(0x000000, 0xFFFFFF, 0xC81E1E) else intArrayOf(0x000000, 0xFFFFFF)
 
-    override fun write(tag: Tag, image: ByteArray, progress: (Int) -> Unit) {
+    override fun write(tag: Tag, image: ByteArray, progress: (Int) -> Unit, status: (String, String) -> Unit) {
         if (!NfcaProtocol.matches(panel, tag.id)) throw DeviceError(
             if (IsoDep.get(tag) != null) "This tag isn't a ${panel.label} screen, or it's a newer revision that isn't supported yet. Check the selected screen. Nothing was written."
             else "This tag isn't a ${panel.label} screen. Check the selected screen. Nothing was written."

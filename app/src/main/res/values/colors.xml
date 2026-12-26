@@ -9,4 +9,6 @@
     <color name="disabled">#8A8A8A</color>
     <color name="disabled_bg">#DDDDDA</color>
     <color name="ripple">#331F4FBF</color>
+    <color name="good">#1B7A34</color>
+    <color name="bad">#B3261E</color>
 </resources>

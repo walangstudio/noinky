@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "noinky"
+rootProject.name = "inktap"
 include(":app")

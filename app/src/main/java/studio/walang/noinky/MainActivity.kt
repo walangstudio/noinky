@@ -2,7 +2,13 @@ package studio.walang.noinky
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Dialog
+import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -16,8 +22,16 @@ import android.graphics.drawable.RippleDrawable
 import android.net.Uri
 import android.nfc.NfcAdapter
 import android.nfc.Tag
+import android.nfc.tech.IsoDep
+import android.nfc.tech.NfcA
+import android.nfc.tech.NfcB
+import android.nfc.tech.NfcF
+import android.nfc.tech.NfcV
+import android.nfc.tech.TagTechnology
 import android.os.Build
 import android.os.Bundle
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.util.Log
 import android.view.Gravity
 import android.view.View
@@ -30,9 +44,13 @@ import android.widget.Toast
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
+import studio.walang.noinky.device.BwryKeychain
 import studio.walang.noinky.device.DEVICES
 import studio.walang.noinky.device.Device
 import studio.walang.noinky.device.DeviceError
+import studio.walang.noinky.device.FrameDetected
+import studio.walang.noinky.device.NeedsRestart
+import studio.walang.noinky.device.UnsupportedScreen
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicReference
 
@@ -47,6 +65,8 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
     private var nfc: NfcAdapter? = null
     private lateinit var title: TextView
     private lateinit var line: TextView
+    /** Live "is the tag on the sensor" line, separate from [title] so it stays true whatever the state is. */
+    private lateinit var sensor: TextView
     private lateinit var bar: ProgressBar
     private lateinit var crop: CropView
     private lateinit var preview: ImageView
@@ -65,6 +85,26 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
     /** What the tag will show, rendered on the UI thread from the editor. */
     @Volatile private var frame: Frame? = null
     private val render = Runnable(::renderPreview)
+    private val relisten = Runnable(::listen)
+    private var resumed = false
+    private var help: Dialog? = null
+    private val nudge = Runnable {
+        if (state.get() == State.ARMED) show("No tag found yet", "Slide the tag slowly over the back of the phone${antennaHint()}. The phone buzzes when it finds it. If it doesn't, turn the tag upside down and take off a thick case. Help has more tips.")
+    }
+    /**
+     * Reader mode is forgotten when NFC is switched off and on, or when the phone's NFC service crashes and restarts
+     * (seen on a OnePlus 10 Pro while powering a large panel); without this the app finds no tags until it is reopened.
+     */
+    private val nfcChanged = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val now = intent.getIntExtra(NfcAdapter.EXTRA_ADAPTER_STATE, 0)
+            Log.d(TAG, "NFC adapter state $now")
+            if (now == NfcAdapter.STATE_ON || now == NfcAdapter.STATE_OFF) listen()
+        }
+    }
+    /** When a tag was last on the sensor; NFC thread only. */
+    private var lastSeen = 0L
+    @Volatile private var foundAt = 0L
 
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
@@ -80,7 +120,11 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
             @Suppress("DEPRECATION")
             photo = s.getParcelable(KEY_PHOTO)
         }
-        val chosen = getPreferences(MODE_PRIVATE).getString(KEY_DEVICE, null)
+        val prefs = getPreferences(MODE_PRIVATE)
+        // The 4-colour driver takes whatever size the panel reported last time.
+        BwryKeychain.width = prefs.getInt(KEY_FRAME_W, BwryKeychain.width)
+        BwryKeychain.height = prefs.getInt(KEY_FRAME_H, BwryKeychain.height)
+        val chosen = prefs.getString(KEY_DEVICE, null)
         device = DEVICES.find { it.id == chosen } ?: DEVICES.first()
         buildUi()
         showDevice()
@@ -94,6 +138,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         val pad = 16.dp
         title = label(17f, R.color.text).apply { typeface = Typeface.DEFAULT_BOLD; accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
         line = label(14f, R.color.text2).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        sensor = label(14f, R.color.text2).apply { typeface = Typeface.DEFAULT_BOLD; accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
         bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             progressTintList = ColorStateList.valueOf(colorOf(R.color.accent))
@@ -106,6 +151,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
             background = GradientDrawable().apply { cornerRadius = 8.dp.toFloat(); setColor(colorOf(R.color.surface)) }
             addView(title)
             addView(line, wrap().apply { topMargin = 4.dp })
+            addView(sensor, wrap().apply { topMargin = 8.dp })
             addView(bar, match().apply { topMargin = 8.dp })
         }
 
@@ -153,11 +199,15 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, pad)
             addView(card, match())
-            addView(deviceBtn, match().apply { topMargin = 12.dp })
+            addView(LinearLayout(this@MainActivity).apply {
+                isBaselineAligned = false // a two-line name would push its button down and clip it
+                addView(deviceBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                addView(button("Help") { showHelp() }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT).apply { leftMargin = 8.dp })
+            }, match().apply { topMargin = 12.dp })
             addView(editor, match().apply { topMargin = 12.dp })
             addView(tools, match().apply { topMargin = 12.dp })
             addView(adjustHeader, match().apply { topMargin = 16.dp })
-            listOf("Brightness", "Contrast", "Colour").forEachIndexed { i, name ->
+            listOf("Brightness", "Contrast", "Colour", "Lighten midtones").forEachIndexed { i, name ->
                 addView(label(14f, R.color.text2).apply { text = name }, match().apply { topMargin = 4.dp })
                 addView(SeekBar(this@MainActivity).also(sliders::add).apply {
                     max = 100
@@ -203,6 +253,38 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
             .show()
     }
 
+    /** A full-screen page in the app's own theme, so its colours are as explicit as the main screen's. */
+    private fun showHelp() {
+        if (help != null) return
+        val page = Dialog(this, R.style.AppTheme)
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(16.dp, 16.dp, 16.dp, 16.dp)
+            addView(label(22f, R.color.text).apply { text = "Help"; typeface = Typeface.DEFAULT_BOLD })
+            (listOf(Tip("Your phone: ${Build.MODEL}", phoneNote(Build.MODEL))) + TIPS).forEach { tip ->
+                addView(label(16f, R.color.text).apply { text = tip.title; typeface = Typeface.DEFAULT_BOLD }, match().apply { topMargin = 20.dp })
+                addView(label(15f, R.color.text2).apply { text = tip.body }, match().apply { topMargin = 4.dp })
+            }
+            addView(button("Copy details for a report") {
+                copy("InkTap report", report(
+                    packageManager.getPackageInfo(packageName, 0).versionName ?: "?", Build.MANUFACTURER, Build.MODEL,
+                    Build.VERSION.RELEASE, "${device.name}, ${device.width}x${device.height}", title.text.toString(),
+                ))
+                Toast.makeText(this@MainActivity, "Copied", Toast.LENGTH_SHORT).show()
+            }, match().apply { topMargin = 24.dp })
+            addView(button("Close", filled = true) { page.dismiss() }, match().apply { topMargin = 8.dp })
+        }
+        page.setContentView(ScrollView(this).apply { fitsSystemWindows = true; addView(column) })
+        page.window?.decorView?.let {
+            @Suppress("DEPRECATION")
+            it.systemUiVisibility = window.decorView.systemUiVisibility
+            if (Build.VERSION.SDK_INT >= 29) it.isForceDarkAllowed = false
+        }
+        page.setOnDismissListener { help = null }
+        help = page
+        page.show()
+    }
+
     private fun select(d: Device) {
         if (d === device) return
         // Disarm first, or a tag tapped right now gets the old crop stretched to the new shape.
@@ -218,7 +300,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
     }
 
     private fun showDevice() {
-        deviceBtn.text = "Screen: ${device.name}"
+        deviceBtn.text = if (device === BwryKeychain) "Screen: ${device.name}, ${device.width}x${device.height}" else "Screen: ${device.name}"
         crop.aspect = device.width / device.height.toFloat()
     }
 
@@ -226,7 +308,9 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         val adapter = nfc ?: return go(State.EDITING, "No NFC", "This phone has no NFC, so it can't write to a tag.")
         if (!adapter.isEnabled) return go(State.EDITING, "NFC is off", "Turn on NFC in Settings, then press Ready to send.")
         renderPreview()
-        go(State.ARMED, "Ready - hold the tag to the phone", "Place it flat on the back of the phone and keep it still.")
+        go(State.ARMED, "Ready - hold the tag to the phone", "Place it flat on the back of the phone${antennaHint()} and keep it still.")
+        crop.removeCallbacks(nudge)
+        crop.postDelayed(nudge, 12_000)
     }
 
     /** Sets [state] now on the calling thread, then updates the screen on the UI thread. */
@@ -239,6 +323,8 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
     private fun show(head: String, body: String) {
         runOnUiThread {
             val s = state.get()
+            // A write can start behind the Help page: its messages have to be seen.
+            if (s == State.WRITING) help?.dismiss()
             // Screen-off stops NFC, which cuts power to the battery-less panel mid-redraw.
             if (s == State.ARMED || s == State.WRITING) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -312,41 +398,182 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
     // system "New tag collected" screen. Cost: no tap-to-pay while Noinky is in front.
     override fun onResume() {
         super.onResume()
-        val adapter = nfc ?: return
+        resumed = true
+        val changes = IntentFilter(NfcAdapter.ACTION_ADAPTER_STATE_CHANGED)
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(nfcChanged, changes, RECEIVER_NOT_EXPORTED)
+        else registerReceiver(nfcChanged, changes)
+        listen()
+    }
+
+    private fun listen() {
+        val adapter = nfc ?: return showSensor("This phone has no NFC", R.color.bad)
         if (!adapter.isEnabled) {
+            showSensor("NFC is off", R.color.bad)
             if (state.compareAndSet(State.ARMED, State.EDITING)) show("NFC is off", "Turn on NFC in Settings, then press Ready to send.")
             return
         }
-        adapter.enableReaderMode(this, this, NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK, null)
+        showSensor(NO_TAG, R.color.text2)
+        // Every tag type, though the screens so far are all type A: a tag we can't use should say so, not look like no tag.
+        adapter.enableReaderMode(
+            this, this,
+            NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_NFC_B or NfcAdapter.FLAG_READER_NFC_F or
+                NfcAdapter.FLAG_READER_NFC_V or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK,
+            null,
+        )
+    }
+
+    override fun onDestroy() {
+        help?.dismiss()
+        super.onDestroy()
     }
 
     override fun onPause() {
         super.onPause()
+        resumed = false
+        crop.removeCallbacks(relisten)
+        unregisterReceiver(nfcChanged)
         nfc?.disableReaderMode(this)
     }
 
+    /**
+     * Runs on the NFC thread for as long as the tag stays on the phone, so the sensor line is live and
+     * pressing Ready to send with the tag already in place starts the write: Android reports a tag only once.
+     */
     override fun onTagDiscovered(tag: Tag) {
-        val img = frame
-        if (img == null || !state.compareAndSet(State.ARMED, State.WRITING)) {
-            when (state.get()) {
-                State.EMPTY -> show("Not ready yet", "Choose a photo first.")
-                State.EDITING -> show("Not ready yet", "Press Ready to send, then hold the tag to the phone.")
-                else -> {}
-            }
-            return
+        foundAt = System.currentTimeMillis()
+        Log.d(TAG, "tag found, state ${state.get()}, ${tag.techList.joinToString { it.substringAfterLast('.') }}")
+        // Some panels ignore Android's presence check and are found again and again: buzz only the first time.
+        if (System.currentTimeMillis() - lastSeen > 2000) buzz(80)
+        showSensor("\u25CF Tag found - hold it there", R.color.good)
+        when (state.get()) {
+            State.EMPTY -> show("Tag found", "Choose a photo to send to it.")
+            State.EDITING -> show("Tag found", "Press Ready to send to write your photo.")
+            else -> {}
         }
+        do {
+            val img = frame
+            if (img != null && state.compareAndSet(State.ARMED, State.WRITING) && !write(tag, img)) break
+        } while (waitForArm(tag))
+        lastSeen = System.currentTimeMillis()
+        Log.d(TAG, "tag gone, state ${state.get()}")
+        showSensor(NO_TAG, R.color.text2)
+    }
+
+    /** Watches a tag that isn't being written. True once the user presses Ready to send, false when the tag leaves. */
+    private fun waitForArm(tag: Tag): Boolean {
+        val tech: TagTechnology = IsoDep.get(tag) ?: NfcA.get(tag) ?: NfcB.get(tag) ?: NfcF.get(tag) ?: NfcV.get(tag) ?: return false
+        try {
+            tech.connect()
+            while (tech.isConnected) {
+                if (state.get() == State.ARMED) return true
+                Thread.sleep(200)
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "tag watch ended: $e")
+        } finally {
+            runCatching { tech.close() } // the driver opens its own connection
+        }
+        return false
+    }
+
+    /** False when the tag was lost: Android reports it again once it is back. */
+    private fun write(tag: Tag, img: Frame): Boolean {
         show("Writing - don't move", "Keep holding until it says Done.")
         runOnUiThread { bar.progress = 0 }
         try {
-            img.device.write(tag, img.pixels) { p -> runOnUiThread { bar.progress = p } }
+            img.device.write(tag, img.pixels, { p -> runOnUiThread { bar.progress = p } }) { head, body ->
+                buzz(40)
+                show(head, body)
+            }
+            Log.d(TAG, "write done")
+            buzz(80, 100, 80)
             go(State.EDITING, "Done", "The tag shows your photo. You can move it now.")
+        } catch (e: FrameDetected) {
+            Log.d(TAG, "screen is ${e.width}x${e.height}, nothing written")
+            buzz(80, 100, 80)
+            runOnUiThread { adopt(e) }
+            go(State.EDITING, "Found your screen", e.message!!)
+        } catch (e: UnsupportedScreen) {
+            Log.w(TAG, "unsupported screen: ${e.details}")
+            buzz(500)
+            runOnUiThread { copy("InkTap screen details", e.details) }
+            go(State.EDITING, "Couldn't write", e.message!!)
+        } catch (e: NeedsRestart) {
+            Log.d(TAG, "restarting the tag: ${e.heading}")
+            buzz(40)
+            go(State.ARMED, e.heading, e.body)
+            restartTag(tag)
+            return false
         } catch (e: DeviceError) {
+            Log.w(TAG, "write refused: ${e.message}")
+            buzz(500)
             go(State.EDITING, "Couldn't write", e.message!!)
         } catch (e: Throwable) {
             // IOException when the tag leaves the field, SecurityException "Tag is out of date"; Throwable so nothing leaves the UI stuck in WRITING.
             Log.w(TAG, "write failed", e)
-            go(State.ARMED, "Lost the tag", "Hold it flat and still on the back of the phone to try again.")
+            buzz(500)
+            go(State.ARMED, "Lost the tag", "Lift it off, then hold it flat and still on the back of the phone to try again.")
+            return false
         }
+        return true
+    }
+
+    /**
+     * Lifts the tag off and puts it back, in effect. Android keeps the field on for as long as a tag is connected and
+     * won't change what it polls for, so first have it drop the tag, then poll only for a type no supported screen is,
+     * which leaves the tag without power, and then [listen] again.
+     */
+    private fun restartTag(tag: Tag) {
+        val dropped = runCatching { nfc?.ignore(tag, 1000, null, null) }.getOrNull()
+        val since = System.currentTimeMillis()
+        Log.d(TAG, "dropped the tag: $dropped")
+        runOnUiThread {
+            if (!resumed) return@runOnUiThread
+            crop.removeCallbacks(relisten)
+            crop.postDelayed({
+                if (resumed) nfc?.enableReaderMode(this, this, NfcAdapter.FLAG_READER_NFC_V or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK, null)
+            }, 300)
+            crop.postDelayed(relisten, 2500)
+            crop.postDelayed({
+                if (state.get() == State.ARMED && foundAt < since) show("Lift the tag off and put it back", "Your photo is on the tag. It draws once the phone finds it again.")
+            }, 5500)
+        }
+    }
+
+    private fun showSensor(text: String, colorRes: Int) = runOnUiThread {
+        sensor.text = text
+        sensor.setTextColor(colorOf(colorRes))
+    }
+
+    /** Vibrates: on, off, on... in milliseconds. */
+    private fun buzz(vararg ms: Long) {
+        val v = getSystemService(Vibrator::class.java) ?: return
+        val pattern = longArrayOf(0) + ms
+        if (Build.VERSION.SDK_INT >= 26) v.vibrate(VibrationEffect.createWaveform(pattern, -1))
+        else @Suppress("DEPRECATION") v.vibrate(pattern, -1)
+    }
+
+    /** Where to hold the tag, on phones that say where their NFC antenna is (Android 14 on, and not all do). */
+    private fun antennaHint(): String {
+        if (Build.VERSION.SDK_INT < 34) return ""
+        val info = runCatching { nfc?.nfcAntennaInfo }.getOrNull() ?: return ""
+        val antenna = info.availableNfcAntennas.firstOrNull() ?: return ""
+        Log.d(TAG, "antenna ${antenna.locationX},${antenna.locationY} of ${info.deviceWidth}x${info.deviceHeight}")
+        return antennaHint(info.deviceHeight, antenna.locationY)
+    }
+
+    /** Takes the size a 4-colour panel reported, so the crop and preview match it. */
+    private fun adopt(found: FrameDetected) {
+        BwryKeychain.width = found.width
+        BwryKeychain.height = found.height
+        getPreferences(MODE_PRIVATE).edit().putInt(KEY_FRAME_W, found.width).putInt(KEY_FRAME_H, found.height).apply()
+        val reshaped = crop.aspect != found.width / found.height.toFloat()
+        showDevice()
+        if (!reshaped) renderPreview()
+    }
+
+    private fun copy(label: String, text: String) {
+        getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText(label, text))
     }
 
     private fun resetEdits() {
@@ -377,9 +604,11 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         if (crop.bitmap == null || crop.width == 0) return
         val w = device.width
         val h = device.height
-        val idx = quantize(crop.render(w, h), w, h, device.palette, diffuse)
+        val idx = quantize(midtones(crop.render(w, h), levels[3]), w, h, device.palette, diffuse)
         frame = Frame(device, idx)
-        val bmp = Bitmap.createBitmap(IntArray(idx.size) { device.palette[idx[it].toInt()] or 0xFF000000.toInt() }, w, h, Bitmap.Config.ARGB_8888)
+        // Shown in paper-like inks so the preview looks like the panel, not a screen.
+        val shownInks = paperInks(device.palette)
+        val bmp = Bitmap.createBitmap(IntArray(idx.size) { shownInks[idx[it].toInt()] or 0xFF000000.toInt() }, w, h, Bitmap.Config.ARGB_8888)
         // Nearest-neighbour so the dither dots look like the panel, not a blur. Panels wider than the preview
         // (two thirds of the crop box) are averaged down, or the dots turn into stripes.
         val room = crop.width * 2 / 3
@@ -424,13 +653,32 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
     private val Int.dp get() = (this * resources.displayMetrics.density).toInt()
 
     companion object {
-        private const val TAG = "Noinky"
+        private const val TAG = "InkTap"
+        private const val NO_TAG = "\u25CB No tag on the phone"
         private const val PICK = 1
         private const val MAX_SIDE = 2048
         private const val KEY_PHOTO = "photo"
         private const val KEY_LEVELS = "levels"
         private const val KEY_DIFFUSE = "diffuse"
         private const val KEY_DEVICE = "device"
-        private val DEFAULTS = intArrayOf(50, 55, 80) // brightness, contrast, colour; 50 = unchanged
+        private const val KEY_FRAME_W = "frame_w"
+        private const val KEY_FRAME_H = "frame_h"
+        private val DEFAULTS = intArrayOf(50, 55, 80, 50) // brightness, contrast, colour, midtones; 50 = unchanged
+    }
+}
+
+/**
+ * [y] is the antenna's height above the bottom edge. The API promises millimetres, but a OnePlus 10 Pro answers
+ * in screen pixels (1510 of 2414), so only a believable phone height is turned into centimetres.
+ */
+internal fun antennaHint(height: Int, y: Int): String {
+    val fromTop = height - y
+    if (y <= 0 || fromTop <= 0) return ""
+    if (height in 100..250) return ", about ${maxOf(1, (fromTop + 5) / 10)} cm from the top"
+    return when (fromTop * 100 / height) {
+        in 0..24 -> ", near the top"
+        in 25..44 -> ", a little above the middle"
+        in 45..55 -> ", in the middle"
+        else -> ", below the middle"
     }
 }

@@ -15,8 +15,14 @@ class BwryProtocolTest {
         assertEquals(BwryProtocol.Config(200, 200, flipH = false, flipV = false, hasPower = false), BwryProtocol.parseConfig(info, mode))
     }
 
+    @Test fun keychainNeedsNoModeString() {
+        // Colour mode 0x07 is enough on its own; the mode string only matters for older firmware.
+        assertEquals(200, BwryProtocol.parseConfig(info, "9000".unhex())?.width)
+    }
+
     @Test fun refusesUnknownLayout() {
-        assertNull(BwryProtocol.parseConfig(info, "9000".unhex()))
+        val other = info.copyOf().also { it[3] = 0x31 }
+        assertNull(BwryProtocol.parseConfig(other, "9000".unhex()))
     }
 
     @Test fun packsTwoBitCodesMirroredMsbFirst() {
@@ -44,5 +50,10 @@ class BwryProtocolTest {
             java.io.File(dir, "$n.raw").writeBytes(raw)
             java.io.File(dir, "$n.lzo").writeBytes(BwryProtocol.lzoLiteral(raw))
         }
+    }
+
+    @Test fun refreshCarriesPowerUpDelayAndWaitMode() {
+        assertEquals("F0D4858000", BwryProtocol.refreshApdu(0, withFlag = true).hex())
+        assertEquals("F0D4A80000", BwryProtocol.refreshApdu(0, withFlag = false, delay = 40).hex())
     }
 }

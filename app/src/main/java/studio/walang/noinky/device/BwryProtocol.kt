@@ -1,7 +1,8 @@
 package studio.walang.noinky.device
 
 /**
- * Wire protocol for 4-colour (black/white/red/yellow) battery-less NFC e-paper keychains.
+ * Wire protocol for 4-colour (black/white/red/yellow) battery-less NFC e-paper: Einky keychains and frames,
+ * and Good Display style 4-colour cards. The panel reports its own size.
  * Pure logic only: no Android types, so it runs in JVM unit tests. Transport is in [BwryKeychain].
  */
 object BwryProtocol {
@@ -18,6 +19,7 @@ object BwryProtocol {
     private const val OLD_4COLOR = "345F636F6C6F722053637265656E"
 
     data class Config(
+        /** Logical image size, as the user sees the panel. */
         val width: Int,
         val height: Int,
         val flipH: Boolean,
@@ -25,26 +27,47 @@ object BwryProtocol {
         val hasPower: Boolean,
         // Section = image slot on the tag (B1 imageCount); slot 0 is the one displayed. Verified on hardware.
         val sections: Int = 1,
+        /** Framebuffer is the logical image turned 90 degrees clockwise (some wide panels). */
+        val rotated: Boolean = false,
     )
 
+    /** Colour mode byte (A0[1]) of the 4-colour panels seen so far: Einky keychain and Good Display 4-colour cards. */
+    private const val MODE_4COLOR = 0x07
+    // Panels whose framebuffer is rotated / row-reversed, from published notes on Good Display cards.
+    private val ROTATED = setOf(296 to 128, 250 to 128)
+    private val VFLIP = setOf(250 to 128)
+
     /**
-     * Parses the 00D1 response. Only the 4-colour layout is supported; anything else returns null
-     * rather than guessing a layout and writing garbage.
+     * Parses the 00D1 response (A0 = flags, colour mode, rows per block, height x bpp, width).
+     * Only 4-colour layouts are supported; anything else returns null rather than guessing a
+     * layout and writing garbage. The size comes from the panel, so any 4-colour size works.
      */
     fun parseConfig(info: ByteArray, mode: ByteArray): Config? {
-        if (info.size < 9 || info[0] != 0xA0.toByte()) return null
+        if (info.size < 9 || info[0] != 0xA0.toByte() || info[1].u() < 7) return null
         val old4 = mode.hex().contains(OLD_4COLOR)
-        val colorCode = info[4].u()
-        if (!old4 || colorCode != 0x20) return null
-        val height = (info[5].u() shl 8) or info[6].u()
-        val width = (info[7].u() shl 8) or info[8].u()
+        val colorMode = info[3].u()
+        if (colorMode != MODE_4COLOR && !old4) return null
+        val heightRaw = (info[5].u() shl 8) or info[6].u()
+        var width = (info[7].u() shl 8) or info[8].u()
+        var height = heightRaw / 2 // 2 bits per pixel
+        if (width <= 0 || height <= 0 || width > 2000 || height > 2000) return null
         val tags = tlv(info)
+        val hasPower = tags[0xB3]?.firstOrNull()?.u() == 1
+        if (colorMode != MODE_4COLOR) {
+            // Older 4-colour firmware: orientation bits live in the colour mode byte.
+            return Config(width, height, flipH = colorMode and 0x80 != 0, flipV = colorMode and 0x40 != 0, hasPower = hasPower)
+        }
+        // Some panels report portrait numbers for a landscape screen.
+        val swapped = width < height
+        if (swapped) width = height.also { height = width }
+        val rotated = (width to height) in ROTATED
         return Config(
             width = width,
-            height = height / 2,
-            flipH = info[3].u() and 0x80 != 0,
-            flipV = info[3].u() and 0x40 != 0,
-            hasPower = tags[0xB3]?.firstOrNull()?.u() == 1,
+            height = height,
+            flipH = swapped && !rotated,
+            flipV = (width to height) in VFLIP,
+            hasPower = hasPower,
+            rotated = rotated,
         )
     }
 
@@ -60,21 +83,31 @@ object BwryProtocol {
         return out
     }
 
-    /** Packs palette indices (row-major, width*height) into the panel's 2-bit layout. */
+    /**
+     * Packs palette indices (row-major, width*height) into the panel's 2-bit layout:
+     * framebuffer rows (after rotation and flips), each read right-to-left, first pixel of a byte in the high bits.
+     */
     fun pack(cfg: Config, idx: ByteArray): ByteArray {
         val w = cfg.width
         val h = cfg.height
         require(idx.size == w * h)
-        val out = ByteArray(w * h / 4)
-        var n = 0
-        var acc = 0
-        for (row in 0 until h) for (col in 0 until w) {
-            val sx = if (cfg.flipH) col else w - 1 - col
-            val sy = if (cfg.flipV) h - 1 - row else row
+        val fbW = if (cfg.rotated) h else w
+        val fbH = if (cfg.rotated) w else h
+        val perRow = (fbW + 3) / 4
+        val out = ByteArray(perRow * fbH)
+        for (row in 0 until fbH) for (col in 0 until perRow * 4) {
+            // Rows are padded on the right to whole bytes and read right-to-left; a flipped row is reversed first.
+            val v = perRow * 4 - 1 - col
+            val fx = if (cfg.flipH) fbW - 1 - v else v
+            val fy = if (cfg.flipV) fbH - 1 - row else row
+            val code = if (v >= fbW) 0 else {
+                // Clockwise rotation: framebuffer (fx, fy) shows logical pixel (fy, h - 1 - fx).
+                val (lx, ly) = if (cfg.rotated) fy to (h - 1 - fx) else fx to fy
+                CODE[idx[ly * w + lx].toInt()]
+            }
             val slot = col and 3
-            if (slot == 0) acc = 0
-            acc = acc or (CODE[idx[sy * w + sx].toInt()] shl (6 - 2 * slot))
-            if (slot == 3) out[n++] = acc.toByte()
+            val n = row * perRow + col / 4
+            out[n] = (out[n].toInt() or (code shl (6 - 2 * slot))).toByte()
         }
         return out
     }
@@ -115,8 +148,20 @@ object BwryProtocol {
         return apdus
     }
 
-    fun refreshApdu(section: Int, withFlag: Boolean): ByteArray =
-        byteArrayOf(0xF0.toByte(), 0xD4.toByte(), 0x85.toByte(), (if (withFlag) section or 0x80 else section).toByte(), 0)
+    /** The panel's low voltage alarm: the phone isn't feeding the tag enough power to redraw. */
+    const val LOW_POWER = "68CA"
+
+    /**
+     * Redraw, after giving the panel [delay] x 100 ms to power up (1..127). With the flag the tag answers at once and is
+     * polled; without it, it answers when the redraw is over, or says why it failed.
+     */
+    fun refreshApdu(section: Int, withFlag: Boolean, delay: Int = 5): ByteArray {
+        require(delay in 1..127) // 0 means the panel has its own battery
+        return byteArrayOf(0xF0.toByte(), 0xD4.toByte(), (0x80 or delay).toByte(), (if (withFlag) section or 0x80 else section).toByte(), 0)
+    }
+
+    /** Fallback when 00D1 is refused: some cards want this before anything else. */
+    const val CMD_AUTH = "002000010420091210"
 
     fun isOk(resp: ByteArray) = resp.size >= 2 && resp[resp.size - 2] == 0x90.toByte() && resp[resp.size - 1] == 0.toByte()
 

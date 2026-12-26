@@ -43,3 +43,30 @@ fun quantize(argb: IntArray, w: Int, h: Int, palette: IntArray, diffuse: Boolean
     }
     return out
 }
+
+/**
+ * Lightens (level above 50) or darkens (below 50) the mid-tones of ARGB pixels in place, leaving pure black
+ * and white alone. E-paper prints darker than a phone screen, so photos often need their shadows opened up.
+ */
+fun midtones(argb: IntArray, level: Int): IntArray {
+    if (level == 50) return argb
+    val gamma = Math.pow(2.0, (50 - level.coerceIn(0, 100)) / 50.0) // 0.5 (lighter) .. 2.0 (darker)
+    val lut = IntArray(256) { (255 * Math.pow(it / 255.0, gamma) + 0.5).toInt().coerceIn(0, 255) }
+    for (i in argb.indices) {
+        val p = argb[i]
+        argb[i] = (p and 0xFF000000.toInt()) or (lut[p shr 16 and 0xFF] shl 16) or (lut[p shr 8 and 0xFF] shl 8) or lut[p and 0xFF]
+    }
+    return argb
+}
+
+/**
+ * Display colours for a palette's inks: e-paper white is a warm grey and its black isn't jet black,
+ * so the preview uses these instead of the pure values the dither matches against.
+ */
+fun paperInks(palette: IntArray): IntArray = IntArray(palette.size) {
+    when (palette[it]) {
+        0xFFFFFF -> 0xE9E6DC
+        0x000000 -> 0x26262A
+        else -> palette[it]
+    }
+}
